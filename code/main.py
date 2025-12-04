@@ -23,14 +23,14 @@ def fl_finetune(
         global_model: str = '',
         data_path: str = './data',
         output_dir: str = './lora-shepherd/',
-        # FL hyperparamas
+        # FL hyperparams
         client_selection_strategy: str = 'random',
         client_selection_frac: float = 0.1,
         num_communication_rounds: int = 50,
         num_clients: int = 10,
         subsets: int = 0,
-        # Local training hyperparams
-        local_batch_size: int = 128,  # 64,
+        # Local training params
+        local_batch_size: int = 128,
         local_micro_batch_size: int = 8,
         local_num_epochs: int = 3,
         local_learning_rate: float = 3e-4,
@@ -41,6 +41,12 @@ def fl_finetune(
         local_model: bool = False,
         glocal: bool = False,
         local_weight: float = 0.5,
+
+        # ⭐ Differential Privacy (TASK 1)
+        dp: bool = False,
+        clip_norm: float = 1.0,
+        noise_multiplier: float = 0.5,
+
         # LoRA hyperparams
         lora_r: int = 8,
         lora_alpha: int = 16,
@@ -49,17 +55,20 @@ def fl_finetune(
             "q_proj",
             "v_proj",
         ],
+
         # llm hyperparams
         train_on_inputs: bool = False,
         group_by_length: bool = False,
-        resume_from_checkpoint: str = None,  # either training checkpoint or final adapter
-        prompt_template_name: str = "alpaca",  # The prompt template to use, will default to alpaca.
-        #wandb
+        resume_from_checkpoint: str = None,
+        prompt_template_name: str = "alpaca",
+
+        # wandb
         wandb_project: str = "",
         wandb_run_name: str = "",
-        wandb_watch: str = "",  # options: false | gradients | all
-        wandb_log_model: str = "",  # options: false | true
+        wandb_watch: str = "",
+        wandb_log_model: str = "",
 ):
+    # print config
     if int(os.environ.get("LOCAL_RANK", 0)) == 0:
         print(
             f"Federated Finetuning LLM-LoRA with params:\n"
@@ -85,15 +94,16 @@ def fl_finetune(
             f"group_by_length: {group_by_length}\n"
             f"resume_from_checkpoint: {resume_from_checkpoint or False}\n"
             f"prompt template: {prompt_template_name}\n"
+            f"⭐ Differential Privacy enabled: {dp}\n"
+            f"⭐ clip_norm: {clip_norm}\n"
+            f"⭐ noise_multiplier: {noise_multiplier}\n"
         )
-    assert (
-        global_model
-    ), "Please specify a --global_model, e.g. --global_modell='decapoda-research/llama-7b-hf'"
+
+    assert global_model, "Please specify --global_model"
 
     data_path = os.path.join(data_path, str(num_clients))
-    assert (os.path.exists(data_path), "Please generate the data files for each client")
+    assert os.path.exists(data_path), "Client data files missing."
 
-    # set up the global model & toknizer
     gradient_accumulation_steps = local_batch_size // local_micro_batch_size
     prompter = Prompter(prompt_template_name)
     device_map = "auto"
@@ -101,21 +111,20 @@ def fl_finetune(
     ddp = world_size != 1
     if ddp:
         device_map = {"": int(os.environ.get("LOCAL_RANK") or 0)}
-        gradient_accumulation_steps = gradient_accumulation_steps // world_size
-    
-    # Check if parameter passed or if set within environ
+        gradient_accumulation_steps //= world_size
+
+    # wandb setup
     use_wandb = len(wandb_project) > 0 or (
-        "WANDB_PROJECT" in os.environ and len(os.environ["WANDB_PROJECT"]) > 0
+            "WANDB_PROJECT" in os.environ and len(os.environ["WANDB_PROJECT"]) > 0
     )
-    # Only overwrite environ if wandb param passed
     if len(wandb_project) > 0:
         os.environ["WANDB_PROJECT"] = wandb_project
     if len(wandb_watch) > 0:
         os.environ["WANDB_WATCH"] = wandb_watch
     if len(wandb_log_model) > 0:
         os.environ["WANDB_LOG_MODEL"] = wandb_log_model
-    
 
+    # load model + tokenizer
     model = LlamaForCausalLM.from_pretrained(
         global_model,
         load_in_8bit=True,
@@ -124,9 +133,7 @@ def fl_finetune(
     )
 
     tokenizer = LlamaTokenizer.from_pretrained(global_model)
-    tokenizer.pad_token_id = (
-        0
-    )
+    tokenizer.pad_token_id = 0
     tokenizer.padding_side = "left"
 
     def tokenize(prompt, add_eos_token=True):
@@ -144,31 +151,27 @@ def fl_finetune(
         ):
             result["input_ids"].append(tokenizer.eos_token_id)
             result["attention_mask"].append(1)
-
         result["labels"] = result["input_ids"].copy()
-
         return result
 
     def generate_and_tokenize_prompt(data_point):
         full_prompt = prompter.generate_prompt(
             data_point["instruction"],
-            data_point["input"] if 'input' in data_point.keys() else None,
+            data_point.get("input"),
             data_point["output"],
         )
         tokenized_full_prompt = tokenize(full_prompt)
-        #print(tokenized_full_prompt)
+
         if not train_on_inputs:
             user_prompt = prompter.generate_prompt(
-                data_point["instruction"], data_point["input"] if 'input' in data_point.keys() else None,
+                data_point["instruction"],
+                data_point.get("input"),
             )
             tokenized_user_prompt = tokenize(user_prompt, add_eos_token=False)
             user_prompt_len = len(tokenized_user_prompt["input_ids"])
+            tokenized_full_prompt["labels"] = \
+                [-100] * user_prompt_len + tokenized_full_prompt["labels"][user_prompt_len:]
 
-            tokenized_full_prompt["labels"] = [
-                                                  -100
-                                              ] * user_prompt_len + tokenized_full_prompt["labels"][
-                                                                    user_prompt_len:
-                                                                    ]  # could be sped up, probably
         return tokenized_full_prompt
 
     model = prepare_model_for_int8_training(model)
@@ -181,7 +184,7 @@ def fl_finetune(
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, config)
-    
+
     if not ddp and torch.cuda.device_count() > 1:
         model.is_parallelizable = True
         model.model_parallel = True
@@ -194,82 +197,74 @@ def fl_finetune(
     prv = {}
 
     for epoch in tqdm(range(num_communication_rounds)):
-        
+
         print("\nConducting the client selection")
-        selected_clients_set = client_selection(num_clients, client_selection_frac, client_selection_strategy,
-                                                other_info=epoch, subsets=subsets)
+        selected_clients_set = client_selection(
+            num_clients, client_selection_frac, client_selection_strategy,
+            other_info=epoch, subsets=subsets
+        )
 
         for client_id in selected_clients_set:
             client = GeneralClient(client_id, model, data_path, output_dir)
 
-            print("\nPreparing the local dataset and trainer for Client_{}".format(client_id))
+            print("\nPreparing local dataset for Client_{}".format(client_id))
             client.preprare_local_dataset(generate_and_tokenize_prompt, local_val_set_size)
 
-            if local_model and epoch > 0:
-                client.build_local_trainer(tokenizer,
-                                       local_micro_batch_size,
-                                       gradient_accumulation_steps,
-                                       local_num_epochs,
-                                       local_learning_rate,
-                                       group_by_length,
-                                       ddp)
-                print("Initiating the local training of Client_{}".format(client_id))
-                client.initiate_local_training()
-                if client_selection_strategy=='subset':
-                    client.set_local(epoch=epoch, a=local_weight, prv=prv)
-                else:
-                    client.set_local(epoch=epoch, a=local_weight)
-                print("Local training starts ... ")
-                client.train()
-                print("\nTerminating the local training of Client_{}".format(client_id))
-                model, _, _, _ = client.terminate_local_training(epoch, local_dataset_len_dict, previously_selected_clients_set,config,local=local_model)
+            client.build_local_trainer(
+                tokenizer,
+                local_micro_batch_size,
+                gradient_accumulation_steps,
+                local_num_epochs,
+                local_learning_rate,
+                group_by_length,
+                ddp,
+            )
 
-            client.build_local_trainer(tokenizer,
-                                       local_micro_batch_size,
-                                       gradient_accumulation_steps,
-                                       local_num_epochs,
-                                       local_learning_rate,
-                                       group_by_length,
-                                       ddp)
-
-            print("Initiating the local training of Client_{}".format(client_id))
+            print("Local training starts ... (Client_{})".format(client_id))
             client.initiate_local_training()
+
             if glocal:
                 client.set_glocal(epoch=epoch)
 
-            print("Local training starts ... ")
             client.train()
+            print("\nTerminating local training of Client_{}".format(client_id))
 
-            print("\nTerminating the local training of Client_{}".format(client_id))
-            model, local_dataset_len_dict, previously_selected_clients_set, last_client_id = client.terminate_local_training(
-                epoch, local_dataset_len_dict, previously_selected_clients_set, config, glocal=glocal)
+            model, local_dataset_len_dict, previously_selected_clients_set, last_client_id = \
+                client.terminate_local_training(
+                    epoch, local_dataset_len_dict, previously_selected_clients_set, config, glocal=glocal
+                )
 
-            
             del client
 
         print("Collecting the weights of clients and performing aggregation")
-        model = FedAvg(model,
-                       selected_clients_set,
-                       output_dir,
-                       local_dataset_len_dict,
-                       epoch,
-                       )
-        if client_selection_strategy=='subset':
+
+        # ⭐ DP arguments passed into FedAvg
+        model = FedAvg(
+            model,
+            selected_clients_set,
+            output_dir,
+            local_dataset_len_dict,
+            epoch,
+            dp=dp,
+            clip_norm=clip_norm,
+            noise_multiplier=noise_multiplier,
+        )
+
+        if client_selection_strategy == 'subset':
             for tmp_id in selected_clients_set:
-                if tmp_id not in prv.keys():
-                    prv[tmp_id] = 0
                 prv[tmp_id] = epoch
             print(prv)
-        #torch.save(model.state_dict(), os.path.join(output_dir, str(epoch), "adapter_model.bin"))
-        new_adapter_weight = get_peft_model_state_dict(
-                model, adapter_name='default'
-            )
+
+        # save adapter
+        new_adapter_weight = get_peft_model_state_dict(model, adapter_name='default')
         torch.save(new_adapter_weight, os.path.join(output_dir, str(epoch), "adapter_model.bin"))
         config.save_pretrained(output_dir)
 
-        # Please design the evaluation method based on your specific requirements in the fed_utils/evaluation.py file.
-        eval_loss = global_evaluation(model, val_data_path, generate_and_tokenize_prompt, 1, 'cuda')
-        print('communication round: ', epoch, ' the eval loss: ', eval_loss)
+        # evaluation
+        eval_loss = global_evaluation(
+            model, val_data_path, generate_and_tokenize_prompt, 1, 'cuda'
+        )
+        print('communication round:', epoch, 'eval loss:', eval_loss)
         wandb.log({"eval_loss": eval_loss})
 
 

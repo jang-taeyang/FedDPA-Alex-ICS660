@@ -3,13 +3,24 @@ audtorch==0.6.4
 bitsandbytes==0.41.2.post2
 datasets==2.14.6
 fire==0.5.0
-gradio==5.7.1
-huggingface_hub==0.20.1
+
+# Gradio requires huggingface_hub >= 0.25
+gradio==4.31.1
+
+# Updated to satisfy datasets, accelerate, gradio
+huggingface_hub==0.25.2
+
 numpy==1.23.5
 pandas==2.0.3
 safetensors==0.3.3
-torch==2.4.1
+
+# Compatible with macOS Intel + transformers 4.30
+torch==2.2.2
+
 torchstat==0.0.7
 tqdm==4.66.1
-transformers==4.30.0.dev0
+
+# Stable version matching your codebase
+transformers==4.30.0
+
 wandb==0.18.7
